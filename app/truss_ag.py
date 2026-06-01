@@ -1,195 +1,167 @@
+"""
+Algoritmo Genético – Otimização de Treliça T6 (objetivo único)
+==============================================================
+Cromossomo (20 genes inteiros, cada ∈ {0,1,2}):
+  genes 0-6  → índices de comprimento para [l1,l2,l3,l4,l6,l8,l10]
+               L_VALS[idx] ∈ {1m, 2m, 3m}
+  genes 7-19 → índices de área para [A1..A13]
+               A_VALS[idx] ∈ {3e-4, 4e-4, 5e-4} m²
+
+Função Fitness (maximizar):
+  Fitness = 1 / (0.1·m[kg] + |Δc|[mm] + penalidades)
+
+Penalidades (método das penalidades exteriores):
+  P_tensao = P1 · Σ max(0, σi – σadm)²    [σ em MPa, σadm=150 MPa]
+  P_vao    = P2 · max(0, 8.0 – vão)²       [vão = l1+l2+l3+l4 ≥ 8 m]
+"""
 import numpy as np
-import random
-from app.utils import Utils
+from app.utils import (
+    L_VALS, A_VALS,
+    FORCAS_REAIS, FORCAS_VIRT,
+    SIGMA_ADM,
+    geometria, resolver, delta_c, tensoes_mpa, massa_kg,
+)
+
+P1 = 2000.0   # coeficiente de penalidade – tensão
+P2 = 5000.0   # coeficiente de penalidade – vão mínimo
+
 
 class TrussAG:
     def __init__(
         self,
-        forcas_externas: list[list[float]],
-        forcas_virtuais: list[list[float]],
-        barras_base: int = 4,
-        barras_verticais: int = 3,
-        barras_total: int = 13,
-        E_GPa: float = 200.0,
-        tam_populacao: int = 100,
-        p_mutacao: float = 0.1,
-        p_crossover: float = 0.8,
-        num_geracoes: int = 100,
-        P1: float = 1e5,
-        P2: float = 1e5,
+        tam_populacao: int = 300,
+        num_geracoes:  int = 200,
+        p_crossover:   float = 0.85,
+        p_mutacao:     float = 0.04,
+        frac_elite:    float = 0.05,
+        tour_k:        int = 3,
     ):
-        self.forcas_externas = forcas_externas
-        self.forcas_virtuais = forcas_virtuais
-        self.barras_base = barras_base
-        self.barras_verticais = barras_verticais
-        self.barras_total = barras_total
-        self.E_GPa = E_GPa
-        self.tam_populacao = tam_populacao
-        self.p_mutacao = p_mutacao
-        self.p_crossover = p_crossover
-        self.num_geracoes = num_geracoes
-        self.P1 = P1
-        self.P2 = P2
-        self.utils = Utils()
-        self.tam_cromossomo = self.barras_base + self.barras_verticais + self.barras_total
-        self.populacao = [self.gerar_cromossomo() for _ in range(self.tam_populacao)]
-        self.historico_fronteiras = []
-        self.historico_melhor_cromossomo = []
+        self.tam_pop   = tam_populacao
+        self.num_gen   = num_geracoes
+        self.p_cross   = p_crossover
+        self.p_mut     = p_mutacao
+        self.n_elite   = max(2, int(tam_populacao * frac_elite))
+        self.tour_k    = tour_k
 
-    def iniciar(self):
-        for gen in range(self.num_geracoes):
-            fitnesses = [self.fitness(individuo) for individuo in self.populacao]
+        self.N_LEN   = 7   # genes de comprimento
+        self.N_AREA  = 13  # genes de área
+        self.N_GENES = self.N_LEN + self.N_AREA  # 20
 
-            fronteira, avaliacoes_fronteira = self.obter_fronteira_pareto(self.populacao, fitnesses)
-            
-            fronteira_real = []
-            for ind in fronteira:
-                try:
-                    f_real, _, desloc_total, comp, v_areas = self.calcular_deslocamento(ind)
-                    vol = sum(L * A for L, A in zip(comp, v_areas))
-                    fronteira_real.append([vol, abs(desloc_total)])
-                except Exception:
-                    pass
-            self.historico_fronteiras.append(fronteira_real)
+        # Inicializa população aleatória
+        self.pop = np.random.randint(0, 3, (tam_populacao, self.N_GENES))
 
-            if len(fronteira) > 0:
-                melhor_cromossomo = fronteira[0]
-                self.historico_melhor_cromossomo.append(melhor_cromossomo.copy())
-            else:
-                self.historico_melhor_cromossomo.append(self.populacao[0].copy())
+        # Histórico para visualização
+        self.hist_scatter  = []  # [(m, dc), ...] por geração
+        self.hist_best     = []  # melhor cromossomo por geração
 
-            print(f"Geração {gen + 1} | Indivíduos na Fronteira: {len(fronteira)}")
-            
-            nova_populacao = []
-            num_elite = max(1, int(self.tam_populacao * 0.05))
-            for elitismo in fronteira[:num_elite]:
-                nova_populacao.append(elitismo.copy())
+    # ── Decodificação ────────────────────────────────────────────────────────
+    def decodificar(self, chrom):
+        lens  = L_VALS[chrom[:self.N_LEN]]   # shape (7,)
+        areas = A_VALS[chrom[self.N_LEN:]]   # shape (13,)
+        return lens, areas
 
-            while len(nova_populacao) < self.tam_populacao:
-                pai = self.torneio(fitnesses)
-                mae = self.torneio(fitnesses)
+    # ── Avaliação ────────────────────────────────────────────────────────────
+    def avaliar(self, chrom):
+        """
+        Retorna (fitness, massa, delta_c, N, sigma, comps, areas, nos, barras).
+        Em caso de falha numérica devolve fitness=0 e demais campos None.
+        """
+        lens, areas = self.decodificar(chrom)
+        vao = float(np.sum(lens[:4]))
 
-                primogenito, ultimogenito = self.crossover(pai, mae)
-
-                self.mutar(primogenito)
-                self.mutar(ultimogenito)
-
-                nova_populacao.append(primogenito)
-
-                if len(nova_populacao) < self.tam_populacao:
-                    nova_populacao.append(ultimogenito)
-
-            self.populacao = nova_populacao
-
-        avaliacoes_finais = [self.fitness(ind) for ind in self.populacao]
-        fronteira_final, _ = self.obter_fronteira_pareto(self.populacao, avaliacoes_finais)
-
-        return fronteira_final, self.historico_melhor_cromossomo, self.historico_fronteiras
-
-    def decodificar_cromossomo(self, cromossomo:np.ndarray):
-        l_bases = cromossomo[0:self.barras_base]
-        l_verticais = cromossomo[self.barras_base:self.barras_base+self.barras_verticais]
-        vetor_areas = cromossomo[self.barras_base+self.barras_verticais:]
-
-        return l_bases, l_verticais, vetor_areas
-    
-    def calcular_deslocamento(self, cromossomo: np.ndarray):
-        l_bases, l_verticais, vetor_areas = self.decodificar_cromossomo(cromossomo)
-
-        nos, barras, comprimentos, angulos = self.utils.calcular_comprimentos_howe(l_bases, l_verticais)
-        f_real, reacoes_reais, f_virtual = self.utils.calcular_reacoes_e_forcas(nos, barras, angulos, self.forcas_externas, self.forcas_virtuais)
-        resultados, deslocamento_total = self.utils.calcular_deslocamento_virtual(barras, comprimentos, vetor_areas, f_real, f_virtual, self.E_GPa)
-
-        return f_real, resultados, deslocamento_total, comprimentos, vetor_areas
-    
-    def calcular_penalidades(self, tensoes: list[float], deslocamento_real: float):
-        delta_max = 10.0
-        T_max = 100.0
-        
-        penalidade_deslocamento = max(0, abs(deslocamento_real) - delta_max) * self.P1
-        soma_penalidade_tensao = sum(max(0, T - T_max)**2 for T in tensoes)
-        penalidade_tensao = self.P2 * soma_penalidade_tensao
-        
-        return penalidade_deslocamento + penalidade_tensao
-
-    def fitness(self, cromossomo: np.ndarray):
         try:
-            f_real, _, deslocamento_total, comprimentos, vetor_areas = self.calcular_deslocamento(cromossomo)
+            nos, barras, comps, cos = geometria(lens)
+            N  = resolver(nos, barras, cos, FORCAS_REAIS)
+            Nv = resolver(nos, barras, cos, FORCAS_VIRT)
+
+            dc   = abs(delta_c(barras, comps, areas, N, Nv))
+            m    = massa_kg(comps, areas)
+            sig  = tensoes_mpa(N, areas)
+
+            # ── Penalidades (método das penalidades exteriores) ─────────────
+            pen_tensao = P1 * float(np.sum(np.maximum(0.0, sig - SIGMA_ADM) ** 2))
+            pen_vao    = P2 * max(0.0, 8.0 - vao) ** 2
+            pen_total  = pen_tensao + pen_vao
+
+            fit = 1.0 / (0.1 * m + dc + pen_total)
+            return fit, m, dc, N, sig, comps, areas, nos, barras
+
         except Exception:
-            return 1e9, 1e9
+            return 0.0, 1e9, 1e9, None, None, None, None, None, None
 
-        volume = sum(L * A for L, A in zip(comprimentos, vetor_areas))
-        tensoes = [abs(N) / A for N, A in zip(f_real, vetor_areas)]
-        tensao_max = max(tensoes) if tensoes else 0.0
-        
-        vol_ref = 0.01      # m³
-        T_ref   = 1e5       # kN/m²
- 
-        f1_norm = volume / vol_ref
-        f2_norm = tensao_max / T_ref
- 
-        delta_max = 10.0    # mm
-        T_max     = 1e5     # kN/m²
- 
-        pen_desl  = max(0.0, abs(deslocamento_total) - delta_max) / delta_max * self.P1 / vol_ref
-        pen_tens  = sum(max(0.0, t - T_max) / T_ref for t in tensoes) * self.P2 / T_ref
- 
-        penalidade = pen_desl + pen_tens
- 
-        f1 = f1_norm + penalidade
-        f2 = f2_norm + penalidade
- 
-        return f1, f2
+    # ── Seleção por torneio ───────────────────────────────────────────────────
+    def _torneio(self, fits):
+        idx = np.random.choice(self.tam_pop, self.tour_k, replace=False)
+        return self.pop[idx[np.argmax(fits[idx])]].copy()
 
-    
-    def torneio(self, avaliacoes, num_competidores: int = 3):
-        participantes = random.sample(range(self.tam_populacao), num_competidores)
-        melhor = participantes[0]
-        for i in range(1, num_competidores):
-            cand = participantes[i]
-            if self.dominante(avaliacoes[cand], avaliacoes[melhor]):
-                melhor = cand
-        return self.populacao[melhor].copy()
+    # ── Crossover de ponto único ──────────────────────────────────────────────
+    def _crossover(self, p1, p2):
+        if np.random.rand() < self.p_cross:
+            pt = np.random.randint(1, self.N_GENES)
+            return (np.concatenate([p1[:pt], p2[pt:]]),
+                    np.concatenate([p2[:pt], p1[pt:]]))
+        return p1.copy(), p2.copy()
 
-    def dominante(self, obj_a, obj_b):
-        return (obj_a[0] <= obj_b[0] and obj_a[1] <= obj_b[1]) and (obj_a[0] < obj_b[0] or obj_a[1] < obj_b[1])
+    # ── Mutação uniforme discreta ─────────────────────────────────────────────
+    def _mutar(self, chrom):
+        mask = np.random.rand(self.N_GENES) < self.p_mut
+        chrom[mask] = np.random.randint(0, 3, int(mask.sum()))
+        return chrom
 
-    def obter_fronteira_pareto(self, populacao, avaliacoes):
-        fronteira = []
-        avaliacoes_fronteira = []
-        for i in range(len(populacao)):
-            foi_dominado = False
-            for j in range(len(populacao)):
-                if i != j and self.dominante(avaliacoes[j], avaliacoes[i]):
-                    foi_dominado = True
-                    break
-            if not foi_dominado:
-                fronteira.append(populacao[i])
-                avaliacoes_fronteira.append(avaliacoes[i])
-        return fronteira, avaliacoes_fronteira
+    # ── Loop principal ────────────────────────────────────────────────────────
+    def iniciar(self):
+        best_fit   = -np.inf
+        best_chrom = None
+        best_res   = None
 
-    def gerar_cromossomo(self):
-        l_bases = [random.randint(1, 4) for _ in range(self.barras_base)]
-        l_verticais = [random.randint(1, 5) for _ in range(self.barras_verticais)]
-        areas = [np.random.uniform(0.0001, 0.0005) for _ in range(self.barras_total)]
-        
-        cromossomo = l_bases + l_verticais + areas
-        return np.array(cromossomo, dtype=float)
+        for gen in range(self.num_gen):
+            # Avalia toda a população uma única vez por geração
+            resultados = [self.avaliar(c) for c in self.pop]
+            fits = np.array([r[0] for r in resultados])
 
-    def crossover(self, pai: np.ndarray, mae: np.ndarray):
-        if np.random.rand() < self.p_crossover:
-            ponto = np.random.randint(1, self.tam_cromossomo - 1)
-            primogenito = np.concatenate([pai[:ponto], mae[ponto:]])
-            ultimogenito = np.concatenate([mae[:ponto], pai[ponto:]])
-            return primogenito, ultimogenito
-        return pai.copy(), mae.copy()
+            # Registra scatter (massa vs deslocamento) de todos os indivíduos
+            scatter = [
+                (r[1], r[2])
+                for r in resultados
+                if r[1] < 1e8 and r[2] < 1e8
+            ]
+            self.hist_scatter.append(scatter)
 
-    def mutar(self, individuo: np.ndarray):
-        for i in range(self.tam_cromossomo):
-            if np.random.rand() < self.p_mutacao:
-                if i < self.barras_base:
-                    individuo[i] = random.randint(1, 4)
-                elif i < self.barras_base + self.barras_verticais:
-                    individuo[i] = random.randint(1, 5)
-                else:
-                    individuo[i] = np.random.uniform(0.0001, 0.0005)
+            # Melhor da geração
+            bi = int(np.argmax(fits))
+            if fits[bi] > best_fit:
+                best_fit   = fits[bi]
+                best_chrom = self.pop[bi].copy()
+                best_res   = resultados[bi]
+
+            self.hist_best.append(best_chrom.copy())
+
+            r = best_res
+            if r is not None and r[4] is not None:
+                print(
+                    f"Gen {gen+1:3d}/{self.num_gen} | "
+                    f"Fitness={fits[bi]:.5f} | "
+                    f"m={r[1]:.1f} kg | "
+                    f"Δc={r[2]:.2f} mm | "
+                    f"σmax={r[4].max():.1f} MPa | "
+                    f"vão={float(np.sum(r[5][:4])):.0f} m"
+                )
+            else:
+                print(f"Gen {gen+1:3d}/{self.num_gen} | Fitness={fits[bi]:.5f}")
+
+            # ── Nova população ────────────────────────────────────────────
+            ordem = np.argsort(fits)[::-1]
+            nova_pop = [self.pop[i].copy() for i in ordem[:self.n_elite]]
+
+            while len(nova_pop) < self.tam_pop:
+                f1, f2 = self._crossover(
+                    self._torneio(fits), self._torneio(fits)
+                )
+                nova_pop.append(self._mutar(f1))
+                if len(nova_pop) < self.tam_pop:
+                    nova_pop.append(self._mutar(f2))
+
+            self.pop = np.array(nova_pop[:self.tam_pop])
+
+        print(f"\n=== Evolução concluída. Melhor fitness global: {best_fit:.6f} ===")
+        return best_chrom, best_res

@@ -1,0 +1,206 @@
+\documentclass[12pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[portuguese]{babel}
+\usepackage{amsmath,amssymb}
+\usepackage{geometry}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{float}
+
+\geometry{margin=2.5cm}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt}
+
+\title{%
+  \textbf{Atividade 8 – Otimização de Treliça com Algoritmos Genéticos}\\[4pt]
+  \large Treliça T6 – Carregamento Assimétrico}
+\author{Leandra Matos}
+\date{\today}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\newpage
+
+% ──────────────────────────────────────────────────────────────────────────────
+\section{Descrição do Problema}
+
+A treliça T6 possui carregamento assimétrico com os seguintes valores:
+\begin{itemize}
+  \item $f_1 = 0\,\text{kN}$ (nó A)
+  \item $F_a = 70\,\text{kN}\downarrow$ (nó F)
+  \item $F_3 = 10\,\text{kN}\downarrow$ (nó H)
+  \item $F_4 = 40\,\text{kN}\downarrow$ (nó G)
+  \item $F_5 = 10\,\text{kN}\downarrow$ (nó E)
+\end{itemize}
+
+Propriedades do aço ASTM A36:
+\begin{itemize}
+  \item Massa específica: $\rho = 7870\,\text{kg/m}^3$
+  \item Módulo de elasticidade: $E = 200\,\text{GPa}$
+  \item Limite de escoamento: $\sigma_E = 300\,\text{MPa}$
+  \item Coeficiente de segurança: $S_g = 2 \Rightarrow \sigma_{\text{adm}} = 150\,\text{MPa}$
+\end{itemize}
+
+% ──────────────────────────────────────────────────────────────────────────────
+\section{Formulação da Otimização}
+
+\subsection{Variáveis de Projeto}
+
+\begin{align*}
+  \{l_1;\,l_2;\,l_3;\,l_4;\,l_6;\,l_8;\,l_{10}\} &\in \{1\,\text{m};\;2\,\text{m};\;3\,\text{m}\} \\
+  \{A_1;\;\ldots;\;A_{13}\} &\in \{3\times10^{-4};\;4\times10^{-4};\;5\times10^{-4}\}\,\text{m}^2
+\end{align*}
+
+Total: 20 genes discretos (3 valores cada $\Rightarrow$ $3^{20} \approx 3{,}5 \times 10^9$ combinações).
+
+\subsection{Função Objetivo (Fitness)}
+
+\[
+  \text{Fitness} = \frac{1}{0{,}1\,m_{\text{treliça}}(\text{kg}) + \Delta_c(\text{mm})}
+\]
+
+\textbf{Maximizar} o Fitness equivale a minimizar simultaneamente a massa e o deslocamento em C.
+
+\subsection{Restrição de Tensão – Método das Penalidades}
+
+A restrição $|\sigma_i| \leq \sigma_{\text{adm}} = 150\,\text{MPa}$ é imposta pelo método das penalidades exteriores:
+
+\[
+  P_{\sigma} = P_1 \sum_{i=1}^{13} \max\!\bigl(0,\;|\sigma_i| - \sigma_{\text{adm}}\bigr)^2
+\]
+
+A restrição de vão mínimo ($l_1+l_2+l_3+l_4 \geq 8\,\text{m}$) é tratada analogamente:
+
+\[
+  P_{\text{vão}} = P_2\;\max\!\bigl(0,\;8 - \text{vão}\bigr)^2
+\]
+
+O fitness penalizado é:
+\[
+  \text{Fitness}_{\text{pen}} = \frac{1}{0{,}1\,m + \Delta_c + P_{\sigma} + P_{\text{vão}}}
+\]
+
+% ──────────────────────────────────────────────────────────────────────────────
+\section{Algoritmo Genético – Passo a Passo}
+
+\subsection{Representação (Cromossomo)}
+
+Cada indivíduo é um vetor de 20 genes inteiros $g_i \in \{0,1,2\}$:
+\[
+  \underbrace{g_0,\ldots,g_6}_{\text{comprimentos }l_1,l_2,l_3,l_4,l_6,l_8,l_{10}}
+  \;\Bigg|\;
+  \underbrace{g_7,\ldots,g_{19}}_{\text{áreas }A_1,\ldots,A_{13}}
+\]
+
+O valor real é obtido por descodificação: $l = L_{\text{vals}}[g]$, $A = A_{\text{vals}}[g]$.
+
+\subsection{Parâmetros do AG}
+
+\begin{tabular}{ll}
+  Tamanho da população & 200 \\
+  Número de gerações   & 100 \\
+  Taxa de crossover    & 85\,\% \\
+  Taxa de mutação      & 4\,\% por gene \\
+  Seleção              & Torneio ($k=3$) \\
+  Elitismo             & 5\,\% dos melhores \\
+\end{tabular}
+
+\subsection{Operadores Genéticos}
+
+\paragraph{Inicialização.} População gerada aleatoriamente com genes $\sim \mathcal{U}\{0,1,2\}$.
+
+\paragraph{Avaliação.} Para cada cromossomo: decodifica variáveis $\to$ monta geometria $\to$ resolve equações de equilíbrio (16 equações) $\to$ calcula deslocamento por trabalho virtual $\to$ calcula tensões $\to$ aplica penalidades $\to$ retorna Fitness.
+
+\paragraph{Seleção por torneio.} Sorteia $k=3$ indivíduos; o de maior Fitness é selecionado.
+
+\paragraph{Crossover de ponto único.} Com probabilidade $p_c=0{,}85$, sorteia um ponto de corte $1\leq p < 20$ e troca os genes das duas metades entre os pais.
+
+\paragraph{Mutação uniforme.} Cada gene muda para um valor aleatório $\in\{0,1,2\}$ com probabilidade $p_m=0{,}04$.
+
+\paragraph{Elitismo.} Os 5\,\% melhores indivíduos são copiados diretamente para a próxima geração.
+
+\subsection{Método do Trabalho Virtual}
+
+O deslocamento vertical no nó C é calculado por:
+\[
+  \delta_C = \sum_{i=1}^{13} \frac{N_i^{\text{real}}\cdot N_i^{\text{virtual}}\cdot L_i}{E\cdot A_i}
+\]
+onde $N_i^{\text{virtual}}$ é a força na barra $i$ causada por uma carga unitária descendente ($1\,\text{kN}$) em C.
+
+% ──────────────────────────────────────────────────────────────────────────────
+\section{Resultados da Treliça Ótima}
+
+\subsection{Resumo}
+
+\begin{center}
+\begin{tabular}{ll}
+  \toprule
+  Grandeza & Valor \\
+  \midrule
+  Fitness & 0.070977 \\
+  Massa total & 93.941 kg \\
+  Deslocamento em C & 4.695 mm \\
+  Vão total & 8.0 m \\
+  Comprimentos base & $l_1=2$, $l_2=3$, $l_3=2$, $l_4=1$ \\
+  Alturas (F/H/G) & $l_6=3$, $l_8=3$, $l_{10}=2$ m \\
+  $R_{AX}$ & 0.000 kN \\
+  $R_{AY}$ & 61.250 kN \\
+  $R_{EY}$ & 68.750 kN \\
+  \bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Tabela Completa por Barra}
+
+\begin{table}[H]
+\centering
+\caption{Resultados por barra da treliça ótima}
+\small
+\begin{tabular}{ccccccc}
+  \toprule
+  Barra & N\'os & $L$ (m) & $A$ (m$^2$) & $N$ (kN) & $|\sigma|$ (MPa) & Restr. \\
+  \midrule
+        1 & A--B & 2.0000 & $3\times10^{-4}$ & $+40.833$ (T) & 136.111 & \textcolor{green!60!black}{OK} \\
+        2 & B--C & 3.0000 & $3\times10^{-4}$ & $+40.833$ (T) & 136.111 & \textcolor{green!60!black}{OK} \\
+        3 & C--D & 2.0000 & $3\times10^{-4}$ & $+29.375$ (T) & 97.917 & \textcolor{green!60!black}{OK} \\
+        4 & D--E & 1.0000 & $3\times10^{-4}$ & $+29.375$ (T) & 97.917 & \textcolor{green!60!black}{OK} \\
+        5 & A--F & 3.6056 & $5\times10^{-4}$ & $-73.613$ (C) & 147.227 & \textcolor{green!60!black}{OK} \\
+        6 & B--F & 3.0000 & $3\times10^{-4}$ & $+0.000$ (T) & 0.000 & \textcolor{green!60!black}{OK} \\
+        7 & F--C & 4.2426 & $3\times10^{-4}$ & $-12.374$ (C) & 41.248 & \textcolor{green!60!black}{OK} \\
+        8 & C--H & 3.0000 & $3\times10^{-4}$ & $+6.042$ (T) & 20.139 & \textcolor{green!60!black}{OK} \\
+        9 & C--G & 2.8284 & $3\times10^{-4}$ & $+3.830$ (T) & 12.767 & \textcolor{green!60!black}{OK} \\
+        10 & D--G & 2.0000 & $3\times10^{-4}$ & $+0.000$ (T) & 0.000 & \textcolor{green!60!black}{OK} \\
+        11 & G--E & 2.2361 & $5\times10^{-4}$ & $-65.684$ (C) & 131.369 & \textcolor{green!60!black}{OK} \\
+        12 & F--H & 3.0000 & $4\times10^{-4}$ & $-32.083$ (C) & 80.208 & \textcolor{green!60!black}{OK} \\
+        13 & H--G & 2.2361 & $4\times10^{-4}$ & $-35.870$ (C) & 89.676 & \textcolor{green!60!black}{OK} \\
+  \bottomrule
+\end{tabular}
+\end{table}
+
+(T = tração, C = compressão)
+
+\subsection{Figura da Treliça Ótima}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=\linewidth]{optimal_truss.png}
+  \caption{Treliça ótima – barras coloridas por área transversal.
+           Azul: $3\times10^{-4}$\,m², Verde: $4\times10^{-4}$\,m²,
+           Vermelho: $5\times10^{-4}$\,m².}
+\end{figure}
+
+% ──────────────────────────────────────────────────────────────────────────────
+\section{Conclusão}
+
+O Algoritmo Genético convergiu para uma treliça com massa de
+93.94\,kg e deslocamento vertical de
+4.69\,mm no nó C.
+Todas as barras respeitam o limite de tensão admissível
+$\sigma_{\text{adm}} = 150\,\text{MPa}$ (nenhuma violação detectada).
+O vão total de 8\,m atende o requisito mínimo de 8\,m.
+
+\end{document}

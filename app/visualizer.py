@@ -1,278 +1,196 @@
+"""
+Visualizador – estilo do professor (fundo branco, scatter inset, barras coloridas por área).
+"""
 import numpy as np
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-import matplotlib.animation as animation
 import matplotlib.patches as mpatches
-from matplotlib.lines import Line2D
-from matplotlib.gridspec import GridSpec
-from app.utils import Utils
+from matplotlib.patches import FancyArrowPatch, Polygon
+from matplotlib.collections import PatchCollection
+from app.utils import A_VALS
+
+# ── Mapeamento área → cor (igual ao exemplo do professor) ─────────────────────
+_A_COLOR = {3e-4: '#1f77b4', 4e-4: '#2ca02c', 5e-4: '#d62728'}
+_A_LABEL = {
+    3e-4: r'$A_1 = 3\times10^{-4}\ \mathrm{m}^2$',
+    4e-4: r'$A_2 = 4\times10^{-4}\ \mathrm{m}^2$',
+    5e-4: r'$A_3 = 5\times10^{-4}\ \mathrm{m}^2$',
+}
+_NODE_NAMES = ['A', 'B', 'C', 'D', 'E', 'F', 'H', 'G']
+_LOADS_T6   = [(5, 70, 'F'), (6, 10, 'H'), (7, 40, 'G'), (4, 10, 'E')]
 
 
-# ── Paleta ────────────────────────────────────────────────────────────────────
-BG       = "#0d1117"
-PANEL_BG = "#161b22"
-GRID_COL = "#21262d"
-TEXT_COL = "#e6edf3"
-ACCENT   = "#58a6ff"
-GREEN    = "#3fb950"
-PURPLE   = "#bc8cff"
-RED_C    = "#ff7b72"
-MUTED    = "#8b949e"
+def _bar_lw(area):
+    """Espessura de linha proporcional à área."""
+    idx = {3e-4: 0, 4e-4: 1, 5e-4: 2}.get(round(area, 10), 1)
+    return 1.8 + idx * 1.4
 
 
-def _bar_color(length: float) -> str:
-    if length <= 1.5:
-        return ACCENT
-    elif length <= 2.5:
-        return GREEN
-    else:
-        return RED_C
+def _draw_pin(ax, pos, size=0.18):
+    x, y = pos
+    tri = plt.Polygon(
+        [[x, y], [x - size, y - size*1.6], [x + size, y - size*1.6]],
+        closed=True, facecolor='dimgray', edgecolor='black', linewidth=0.8, zorder=1
+    )
+    ax.add_patch(tri)
+    ax.plot([x - size*1.5, x + size*1.5], [y - size*1.6, y - size*1.6],
+            'k-', linewidth=2, zorder=1)
 
 
-def animar_evolucao(
-    historico_cromossomos,
-    historico_fronteiras,
-    num_geracoes: int,
-    barras_base: int = 4,
-    barras_verticais: int = 3,
+def _draw_roller(ax, pos, size=0.18):
+    x, y = pos
+    tri = plt.Polygon(
+        [[x, y], [x - size, y - size*1.6], [x + size, y - size*1.6]],
+        closed=True, facecolor='dimgray', edgecolor='black', linewidth=0.8, zorder=1
+    )
+    ax.add_patch(tri)
+    for dx in [-size*0.7, size*0.7]:
+        c = plt.Circle((x + dx, y - size*1.6 - size*0.55), size*0.35,
+                        color='dimgray', zorder=1)
+        ax.add_patch(c)
+    ax.plot([x - size*1.8, x + size*1.8], [y - size*1.6 - size*1.1, y - size*1.6 - size*1.1],
+            'k-', linewidth=1.5, zorder=1)
+
+
+def plot_optimal_truss(
+    scatter_history, best_result, gen_num,
+    savepath='optimal_truss.png'
 ):
-    utils = Utils()
-    num_barras = 13  # fixo para a treliça Howe
+    """
+    Gera figura estilo professor com treliça ótima.
+    """
+    fit, m, dc, N, sig, comps, areas, nos, barras = best_result
+    span = nos[4, 0] - nos[0, 0]
 
-    # ── Layout ────────────────────────────────────────────────────────────────
-    fig = plt.figure(figsize=(16, 10), facecolor=BG)
-    gs  = GridSpec(
-        2, 2,
-        figure=fig,
-        width_ratios=[1.6, 1],
-        height_ratios=[2.2, 1],
-        hspace=0.38,
-        wspace=0.32,
-        left=0.05, right=0.97,
-        top=0.93,  bottom=0.07,
-    )
+    fig, ax = plt.subplots(figsize=(13, 8))
+    ax.set_facecolor('white')
+    fig.patch.set_facecolor('white')
 
-    ax_truss  = fig.add_subplot(gs[:, 0])
-    ax_pareto = fig.add_subplot(gs[0, 1])
-    ax_info   = fig.add_subplot(gs[1, 1])
+    # ── Título ────────────────────────────────────────────────────────────────
+    fig.text(0.5, 0.97,
+             f'Genetic_Algorithm _Optimization _Truss (Gen:{gen_num})',
+             ha='center', va='top', fontsize=13, fontweight='bold',
+             bbox=dict(boxstyle='square,pad=0.4', facecolor='white',
+                       edgecolor='black', linewidth=1.2))
 
-    for ax in (ax_truss, ax_pareto, ax_info):
-        ax.set_facecolor(PANEL_BG)
-        for spine in ax.spines.values():
-            spine.set_edgecolor(GRID_COL)
+    fig.text(0.5, 0.905,
+             'Prof. Rubel; rcruzneto@uea.edu.br',
+             ha='center', va='top', fontsize=9, color='gray')
 
-    # ── Configuração estática do ax_truss ─────────────────────────────────────
-    # Determina limites globais varrendo todos os frames
-    all_x, all_y = [], []
-    for crom in historico_cromossomos:
-        lb = crom[:barras_base]
-        lv = crom[barras_base:barras_base + barras_verticais]
-        nos, _, _, _ = utils.calcular_comprimentos_howe(lb, lv)
-        all_x.extend(nos[:, 0])
-        all_y.extend(nos[:, 1])
+    # ── Barras (coloridas por área) ───────────────────────────────────────────
+    for k, (i, j) in enumerate(barras):
+        x = [nos[i, 0], nos[j, 0]]
+        y = [nos[i, 1], nos[j, 1]]
+        area = round(float(areas[k]), 10)
+        color = _A_COLOR.get(area, '#888888')
+        ax.plot(x, y, color=color, linewidth=_bar_lw(area),
+                solid_capstyle='round', zorder=3)
 
-    x_min, x_max = min(all_x), max(all_x)
-    y_min, y_max = min(all_y), max(all_y)
-    pad_x = (x_max - x_min) * 0.12 or 0.5
-    pad_y = (y_max - y_min) * 0.35 or 0.5
+    # ── Nós ───────────────────────────────────────────────────────────────────
+    ax.scatter(nos[:, 0], nos[:, 1], s=55, color='black', zorder=6)
 
-    ax_truss.set_xlim(x_min - pad_x, x_max + pad_x)
-    ax_truss.set_ylim(y_min - pad_y * 1.5, y_max + pad_y)
-    ax_truss.set_aspect('equal')
-    ax_truss.set_xlabel("x (m)", color=MUTED, fontsize=9)
-    ax_truss.set_ylabel("y (m)", color=MUTED, fontsize=9)
-    ax_truss.tick_params(colors=MUTED)
-    ax_truss.grid(True, color=GRID_COL, linestyle='--', linewidth=0.6, alpha=0.8)
+    # Rótulos dos nós (posição relativa ao span)
+    span_ = nos[4, 0] - nos[0, 0]
+    off_y = span_ * 0.035  # offset vertical proporcional
+    off_x_top = span_ * 0.04
+    for k, (nx, ny) in enumerate(nos):
+        if k < 5:  # nós da base
+            ax.text(nx, ny - off_y * 2.5, _NODE_NAMES[k],
+                    ha='center', va='top', fontsize=11, fontweight='bold', zorder=7)
+        else:      # nós do topo
+            ax.text(nx - off_x_top, ny + off_y * 1.5, _NODE_NAMES[k],
+                    ha='right', va='bottom', fontsize=11, fontweight='bold', zorder=7)
 
-    len_legend = [
-        mpatches.Patch(color=ACCENT, label="L ≤ 1.5 m"),
-        mpatches.Patch(color=GREEN,  label="1.5 < L ≤ 2.5 m"),
-        mpatches.Patch(color=RED_C,  label="L > 2.5 m"),
+    # ── Apoios ────────────────────────────────────────────────────────────────
+    _draw_pin(ax, nos[0])
+    _draw_roller(ax, nos[4])
+
+    # ── Setas de carga ────────────────────────────────────────────────────────
+    F_max = 70.0
+    arrow_scale = max(nos[:, 1].max(), 1.5) * 0.55  # escala visual
+    for node_idx, F_kN, label in _LOADS_T6:
+        nx, ny = nos[node_idx]
+        length = arrow_scale * (F_kN / F_max)
+        ax.annotate(
+            '', xy=(nx, ny), xytext=(nx, ny + length),
+            arrowprops=dict(arrowstyle='->', color='black',
+                            lw=1.4, mutation_scale=14),
+            zorder=8
+        )
+        ax.text(nx + 0.15, ny + length * 0.55,
+                f'{F_kN:.0f} kN', fontsize=9, va='center', zorder=8)
+
+    # ── "OPTIMAL TRUSS" ───────────────────────────────────────────────────────
+    ax.text(0.60, 0.72, 'TRELIÇA ÓTIMA',
+            transform=ax.transAxes, fontsize=18, color='red',
+            fontweight='bold', ha='center', va='center', zorder=9)
+
+    # ── Caixa de informações ──────────────────────────────────────────────────
+    info = f'↓ δ (nó C): {dc:.2f} mm\nm: {m:.1f} kg'
+    ax.text(0.36, 0.22, info,
+            transform=ax.transAxes, fontsize=12, ha='center', va='center',
+            bbox=dict(boxstyle='round,pad=0.5', facecolor='white',
+                      edgecolor='black', linewidth=1.2, alpha=0.95),
+            zorder=9)
+
+    # ── Legenda de áreas ──────────────────────────────────────────────────────
+    legend_handles = [
+        mpatches.Patch(color=_A_COLOR[a], label=_A_LABEL[a])
+        for a in [3e-4, 4e-4, 5e-4]
     ]
-    ax_truss.legend(
-        handles=len_legend,
-        loc='upper right',
-        fontsize=8,
-        framealpha=0.25,
-        facecolor=PANEL_BG,
-        edgecolor=GRID_COL,
-        labelcolor=TEXT_COL,
-    )
+    ax.legend(handles=legend_handles, loc='upper right',
+              fontsize=10, framealpha=0.95, edgecolor='black',
+              handlelength=2.5)
 
-    title_truss = ax_truss.set_title(
-        f"Treliça Howe — Geração 1 / {num_geracoes}",
-        fontsize=13, color=TEXT_COL, fontweight='bold', pad=10,
-    )
+    # ── Scatter inset (canto superior esquerdo, menor e mais acima) ──────────
+    # [left, bottom, width, height] em coordenadas de eixo (0-1)
+    ax_ins = ax.inset_axes([0.02, 0.63, 0.20, 0.30])
+    ax_ins.set_facecolor('white')
+    for spine in ax_ins.spines.values():
+        spine.set_edgecolor('gray')
 
-    # ── Objetos mutáveis da treliça (criados uma vez) ─────────────────────────
-    bar_lines   = [ax_truss.plot([], [], color=ACCENT, linewidth=2,
-                                 solid_capstyle='round', zorder=2)[0]
-                   for _ in range(num_barras)]
-    bar_labels  = [ax_truss.text(0, 0, '', fontsize=6.5, color=TEXT_COL,
-                                 ha='center', va='bottom',
-                                 fontfamily='monospace', zorder=5)
-                   for _ in range(num_barras)]
-    node_scatter = ax_truss.scatter([], [], s=60, color=TEXT_COL,
-                                    zorder=3, edgecolors=BG, linewidths=1.2)
-    node_labels  = [ax_truss.text(0, 0, str(k), fontsize=7, color=MUTED,
-                                  ha='center', va='top', fontfamily='monospace')
-                    for k in range(8)]  # 8 nós fixos
+    if scatter_history:
+        all_m, all_d = [], []
+        for frame in scatter_history:
+            for (mm, dd) in frame:
+                if 50 < mm < 300 and 0 < dd < 50:
+                    all_m.append(mm)
+                    all_d.append(dd)
+        if all_m:
+            ax_ins.scatter(all_m, all_d, s=10, color='gray',
+                           alpha=0.45, zorder=1, label='Indiv.')
+        ax_ins.scatter([m], [dc], s=55, color='#1f77b4',
+                       zorder=4, label='Fittest Indiv.')
 
-    vol_text = ax_truss.text(
-        0.02, 0.02, '',
-        fontsize=8, color=ACCENT, ha='left', va='bottom',
-        fontfamily='monospace', transform=ax_truss.transAxes, zorder=6,
-    )
+    ax_ins.set_xlabel('Massa da treliça (kg)', fontsize=6.5)
+    ax_ins.set_ylabel('Deform. nó C (mm)', fontsize=6.5, labelpad=1)
+    ax_ins.set_title('')
+    ax_ins.tick_params(axis='both', labelsize=6, pad=2)
+    # Afasta os números do eixo Y para não sobrepor o rótulo
+    ax_ins.yaxis.set_tick_params(pad=1)
+    plt.setp(ax_ins.get_yticklabels(), fontsize=6)
+    ax_ins.legend(fontsize=6, loc='upper right', handletextpad=0.3,
+                  borderpad=0.4, labelspacing=0.2)
+    ax_ins.grid(True, alpha=0.3, linewidth=0.5)
 
-    # ── Configuração estática do ax_pareto ────────────────────────────────────
-    ax_pareto.set_facecolor(PANEL_BG)
-    ax_pareto.set_title("Fronteira de Pareto", fontsize=10, color=TEXT_COL,
-                         fontweight='bold', pad=6)
-    ax_pareto.set_xlabel("Volume (m³)", color=MUTED, fontsize=8)
-    ax_pareto.set_ylabel("Tensão Máx. (kN/m²)", color=MUTED, fontsize=8)
-    ax_pareto.tick_params(colors=MUTED, labelsize=7)
-    ax_pareto.grid(True, color=GRID_COL, linestyle='--', linewidth=0.5, alpha=0.7)
+    # ── Eixos principais ──────────────────────────────────────────────────────
+    h_max = nos[:, 1].max()
+    xpad  = max(span * 0.12, 0.7)
+    ypad  = max(h_max * 0.6, 0.8)
+    ax.set_xlim(nos[:, 0].min() - xpad, nos[:, 0].max() + xpad)
+    ax.set_ylim(-ypad, h_max + ypad * 1.6)
+    ax.set_aspect('equal')
+    ax.set_xlabel('x (m)', fontsize=11)
+    ax.set_ylabel('y (m)', fontsize=11)
+    ax.tick_params(labelsize=9)
+    ax.grid(True, alpha=0.2, linewidth=0.6)
 
-    # Objetos mutáveis do Pareto
-    scatter_hist  = ax_pareto.scatter([], [], s=12, color=MUTED, alpha=0.2, zorder=1)
-    pareto_line,  = ax_pareto.plot([], [], color=PURPLE, linewidth=1.2, zorder=2)
-    scatter_front = ax_pareto.scatter([], [], s=30, color=PURPLE,
-                                      edgecolors=BG, linewidths=0.8, zorder=3)
+    # Escala x – rótulos nos nós do chord inferior
+    ax.set_xticks(nos[:5, 0])
+    ax.set_xticklabels([f'{v:.0f}' for v in nos[:5, 0]])
 
-    # ── Configuração estática do ax_info ──────────────────────────────────────
-    ax_info.axis('off')
-    ax_info.set_title("Áreas Transversais (m²)", fontsize=10, color=TEXT_COL,
-                       fontweight='bold', pad=6)
-
-    cols       = 3
-    rows_need  = int(np.ceil(num_barras / cols))
-    col_w      = 1.0 / cols
-    row_h      = 0.85 / max(rows_need, 1)
-
-    # Cria caixas e textos de área uma única vez
-    area_rects = []
-    area_texts = []
-    for k in range(num_barras):
-        col = k % cols
-        row = k // cols
-        cx  = 0.05 + col * col_w
-        cy  = 0.88 - row * row_h
-
-        rect = mpatches.FancyBboxPatch(
-            (cx, cy - row_h * 0.6), col_w * 0.9, row_h * 0.7,
-            boxstyle="round,pad=0.01",
-            linewidth=0.5, edgecolor=GRID_COL,
-            facecolor=plt.cm.YlOrRd(0.5), alpha=0.7,
-            transform=ax_info.transAxes, clip_on=False,
-        )
-        ax_info.add_patch(rect)
-        area_rects.append(rect)
-
-        txt = ax_info.text(
-            cx + col_w * 0.45, cy - row_h * 0.25,
-            f"B{k+1:02d}\n—",
-            fontsize=6.2, color=TEXT_COL, ha='center', va='center',
-            fontfamily='monospace', transform=ax_info.transAxes,
-        )
-        area_texts.append(txt)
-
-    vol_info_text = ax_info.text(
-        0.5, -0.04, '',
-        fontsize=8, color=ACCENT, ha='center', va='bottom',
-        transform=ax_info.transAxes, fontfamily='monospace',
-    )
-
-    # ── Estado acumulado do Pareto ─────────────────────────────────────────────
-    acc_vols = []
-    acc_tens = []
-
-    # ── Função de update — só modifica dados, não recria artistas ─────────────
-    def update(frame: int):
-        cromossomo = historico_cromossomos[frame]
-        l_bases = cromossomo[:barras_base]
-        l_verts = cromossomo[barras_base:barras_base + barras_verticais]
-        areas   = cromossomo[barras_base + barras_verticais:]
-
-        nos, barras, comprimentos, _ = utils.calcular_comprimentos_howe(l_bases, l_verts)
-
-        a_min   = areas.min()
-        a_max   = areas.max()
-        a_range = a_max - a_min if a_max > a_min else 1e-9
-
-        # — Barras —
-        for idx, (i, j) in enumerate(barras):
-            x = [nos[i, 0], nos[j, 0]]
-            y = [nos[i, 1], nos[j, 1]]
-            L   = comprimentos[idx]
-            lw  = 1.5 + 6.0 * (areas[idx] - a_min) / a_range
-            bar_lines[idx].set_data(x, y)
-            bar_lines[idx].set_color(_bar_color(L))
-            bar_lines[idx].set_linewidth(lw)
-
-            mx = (nos[i, 0] + nos[j, 0]) / 2
-            my = (nos[i, 1] + nos[j, 1]) / 2
-            bar_labels[idx].set_position((mx, my + 0.08))
-            bar_labels[idx].set_text(f"{L:.2f}m")
-
-        # — Nós —
-        node_scatter.set_offsets(nos)
-        for k, (nx, ny) in enumerate(nos):
-            node_labels[k].set_position((nx, ny - 0.18))
-
-        # — Título e volume —
-        title_truss.set_text(f"Treliça Howe — Geração {frame + 1} / {num_geracoes}")
-        vol_cur = sum(L * A for L, A in zip(comprimentos, areas))
-        vol_text.set_text(f"Vol: {vol_cur:.5f} m³")
-
-        # — Pareto —
-        pontos = historico_fronteiras[frame]
-        if pontos:
-            vs = [p[0] for p in pontos]
-            ts = [p[1] for p in pontos]
-            acc_vols.extend(vs)
-            acc_tens.extend(ts)
-
-            sorted_pts = sorted(zip(vs, ts))
-            svs = [p[0] for p in sorted_pts]
-            sts = [p[1] for p in sorted_pts]
-            pareto_line.set_data(svs, sts)
-            scatter_front.set_offsets(np.c_[svs, sts])
-
-        if acc_vols:
-            scatter_hist.set_offsets(np.c_[acc_vols, acc_tens])
-            # Reajusta limites do Pareto dinamicamente
-            ax_pareto.set_xlim(min(acc_vols) * 0.95, max(acc_vols) * 1.05)
-            ax_pareto.set_ylim(min(acc_tens) * 0.95, max(acc_tens) * 1.05)
-
-        # — Áreas —
-        for k, A in enumerate(areas):
-            norm_a = (A - a_min) / a_range if a_range > 1e-12 else 0.5
-            area_rects[k].set_facecolor(plt.cm.YlOrRd(0.25 + 0.65 * norm_a))
-            area_texts[k].set_text(f"B{k+1:02d}\n{A*1e4:.2f}×10⁻⁴")
-
-        vol_info_text.set_text(f"Volume atual: {vol_cur:.5f} m³")
-
-        return (bar_lines + bar_labels + [node_scatter] + node_labels
-                + [title_truss, vol_text, pareto_line, scatter_front,
-                   scatter_hist, vol_info_text] + area_rects + area_texts)
-
-    # ── Animação ──────────────────────────────────────────────────────────────
-    ani = animation.FuncAnimation(
-        fig, update,
-        frames=len(historico_cromossomos),
-        interval=120,
-        repeat=False,
-        blit=True,   # só redesenha os artistas retornados por update()
-    )
-
-    fig.suptitle(
-        "Otimização Multiobjetivo de Treliça Howe — NSGA-II",
-        fontsize=14, color=TEXT_COL, fontweight='bold', y=0.98,
-    )
-
-    # ── Salvar GIF ────────────────────────────────────────────────────────────
-    gif_path = "best_truss.gif"
-    print(f"Salvando animação em '{gif_path}'… (isso pode levar alguns instantes)")
-    ani.save(gif_path, writer="pillow", fps=8, dpi=100)
-    print(f"GIF salvo com sucesso: {gif_path}")
-
-    plt.show()
+    plt.tight_layout(rect=[0, 0, 1, 0.90])
+    plt.savefig(savepath, dpi=150, bbox_inches='tight')
+    plt.close()
+    print(f"[Figura salva → '{savepath}']")
